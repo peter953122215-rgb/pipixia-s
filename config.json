@@ -1,0 +1,87 @@
+{
+  "timezone": "Asia/Shanghai",
+  "always_send_email": true,
+  "news_lookback_hours": 48,
+  "sec_lookback_days": 7,
+  "stocks": {
+    "FLNC": {
+      "name": "Fluence Energy",
+      "cik": "0001868941",
+      "shares": 110,
+      "avg_cost": null,
+      "role": "极轻观察仓（等待困境反转确认后加仓）",
+      "rules": {
+        "breakout_price": 6.56,
+        "breakout_min_volume": 15000000,
+        "resistance_low": 5.86,
+        "pullback_zone_low": 4.50,
+        "pullback_zone_high": 5.00,
+        "pullback_shrink_vol_ratio": 0.85,
+        "risk_breakdown_price": 4.50,
+        "covenant_deadline": "2026-12-31"
+      },
+      "positive_keywords": [
+        "covenant",
+        "revolving",
+        "credit facility",
+        "amendment",
+        "extension",
+        "guidance",
+        "fy2027",
+        "fy27",
+        "gross margin",
+        "hyperscaler",
+        "insider buy"
+      ],
+      "negative_keywords": [
+        "default",
+        "offering",
+        "dilution",
+        "going concern",
+        "breach",
+        "downgrade",
+        "class action",
+        "lawsuit"
+      ],
+      "news_query": "\"Fluence Energy\" OR FLNC stock"
+    },
+    "TSLA": {
+      "name": "Tesla",
+      "cik": "0001318605",
+      "shares": 100,
+      "core_shares": 80,
+      "swing_shares": 20,
+      "avg_cost": 395.0,
+      "role": "80股中长线底仓 + 20股短线机动仓",
+      "rules": {
+        "tp1_price": 450.0,
+        "tp2_price": 480.0,
+        "trailing_stop_low": 400.0,
+        "trailing_stop_high": 408.0,
+        "dip_support_low": 380.0,
+        "risk_breakdown_price": 380.0,
+        "rsi_overbought": 70.0
+      },
+      "positive_keywords": [
+        "spacex",
+        "merger",
+        "cybercab",
+        "robotaxi",
+        "optimus",
+        "deliveries",
+        "upgrade",
+        "megapack"
+      ],
+      "negative_keywords": [
+        "merger fails",
+        "talks collapse",
+        "calls off",
+        "downgrade",
+        "recall",
+        "misses deliveries",
+        "antitrust block"
+      ],
+      "news_query": "Tesla OR TSLA stock SpaceX OR deliveries OR Cybercab"
+    }
+  }
+}
