@@ -1,13 +1,27 @@
-name: TSLA & FLNC Pre-Market Monitor
+name: TSLA & FLNC Pre-Market & Open Alert Monitor
 
 on:
   schedule:
-    # UTC 13:00 = 北京时间 (UTC+8) 21:00，每周一至周五美股盘前运行
+    # 1) 北京时间 21:00 (UTC 13:00)：盘前例行完整简报（每天必发）
     - cron: "0 13 * * 1-5"
+    # 2) 北京时间 21:45 (UTC 13:45)：冬令时盘前冲刺 / 夏令时刚开盘15分钟（仅异动/触发信号时发急报）
+    - cron: "45 13 * * 1-5"
+    # 3) 北京时间 22:40 (UTC 14:40)：冬令时刚开盘10分钟（仅异动/触发信号时发急报）
+    - cron: "40 14 * * 1-5"
+    # 4) 北京时间 23:15 (UTC 15:15)：冬令时开盘45分钟方向复核（仅异动/触发信号时发急报）
+    - cron: "15 15 * * 1-5"
   workflow_dispatch:
     inputs:
       dry_run:
         description: "仅在日志中试跑，不发送邮件"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      alert_only:
+        description: "仅触发加仓/止盈/异动预警时才发邮件"
         required: false
         default: "false"
         type: choice
@@ -41,9 +55,16 @@ jobs:
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          CRON_EXPR: ${{ github.event.schedule }}
         run: |
+          ARGS=""
           if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
-            python monitor.py --dry-run
-          else
-            python monitor.py
+            ARGS="$ARGS --dry-run"
           fi
+          # 仅 21:00 (0 13 * * 1-5) 例行必发，其余 3 个盘前冲刺/开盘时段自动启用 --alert-only（有异动才急报）
+          if [ "${{ github.event.inputs.alert_only }}" = "true" ]; then
+            ARGS="$ARGS --alert-only"
+          elif [ "$CRON_EXPR" != "" ] && [ "$CRON_EXPR" != "0 13 * * 1-5" ]; then
+            ARGS="$ARGS --alert-only"
+          fi
+          python monitor.py $ARGS
