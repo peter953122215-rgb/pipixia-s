@@ -593,6 +593,8 @@ def evaluate_flnc(
     is_flash_surge = live_chg >= flash_surge_pct
 
     signal = "WHITE"
+    action_tag = "观望"
+    action_advice = f"继续观望，暂不加仓（维持 ~{cfg['shares']} 股极轻观察仓）"
     headline = "保持轻仓观望（未触发加仓或风控条件）"
     reasons: List[str] = []
     checklist: List[Tuple[str, bool, str]] = []
@@ -651,43 +653,59 @@ def evaluate_flnc(
         )
     )
 
-    # Determine final priority signal
+    # Determine final priority signal & concrete action advice
     if is_breakdown:
         signal = "RED"
+        action_tag = "建议出清/止损"
+        action_advice = f"建议出清止损（或锁死极轻仓位，绝不加仓摊平）——已有效跌破 ${rules['risk_breakdown_price']:.2f} 防守线"
         headline = f"触发风控预警：跌破 ${rules['risk_breakdown_price']:.2f}（切勿越跌越补！）"
         reasons.append(f"当前价格 ${ref_price:.2f} 已跌破 ${rules['risk_breakdown_price']:.2f} 关键防线。")
-    if is_flash_drop:
+    elif is_flash_drop:
         signal = "RED"
+        action_tag = "建议暂停加仓/准备出清"
+        action_advice = f"暂停加仓，盯紧 ${rules['risk_breakdown_price']:.2f} 支撑——若有效跌破建议直接出清止损，切勿接飞刀"
         headline = f"盘前/开盘急杀预警：{phase_label}大跌 {live_chg:+.2f}%（当前 ${ref_price:.2f}）"
         reasons.append(f"{phase_label}跌幅触发 {flash_drop_pct:.1f}% 急杀预警线，请立即检查是否出现突发利空，切勿盲目接飞刀。")
     if neg_hits and has_material_8k:
         signal = "RED"
+        action_tag = "建议出清/避险"
+        action_advice = "建议核验 SEC 8-K 原文后优先出清避险，切勿在基本面恶化时加仓"
         headline = "触发基本面风控预警：检测到负面 8-K / 关键词"
         reasons.append(f"公告/新闻命中风险关键词：{', '.join(neg_hits)}，请立即核验 SEC 8-K 原文。")
 
     if signal != "RED":
         if is_right_add:
             signal = "GREEN"
+            action_tag = "建议加仓"
+            action_advice = f"建议右侧小步加仓（放量突破 ${rules['breakout_price']:.2f} 确认，建议以 $6.00 作为止损防守位）"
             headline = f"触发右侧加仓评估：放量突破 ${rules['breakout_price']:.2f}"
             reasons.append(
                 f"参考价 ${ref_price:.2f} 站上 ${rules['breakout_price']:.2f} 且成交量达 {vol/1e6:.2f}M（≥15M），可评估右侧加仓。"
             )
         elif is_left_add:
             signal = "GREEN"
+            action_tag = "建议低吸加仓"
+            action_advice = f"建议左侧轻仓分批低吸加仓，严格以跌破 ${rules['risk_breakdown_price']:.2f} 止损"
             headline = f"触发左侧企稳加仓评估：回踩 ${rules['pullback_zone_low']:.2f}-${rules['pullback_zone_high']:.2f} 企稳"
             reasons.append(
                 f"回踩至目标企稳区（${ref_price:.2f}）且量能可控，可评估小步试探加仓，严格以 ${rules['risk_breakdown_price']:.2f} 为止损。"
             )
         elif has_material_8k and any(k in pos_hits for k in ("covenant", "revolving", "credit facility", "amendment", "guidance")):
             signal = "GREEN"
+            action_tag = "核验利好后加仓"
+            action_advice = "请先点击下方 SEC 8-K 确认银团契约展期或 FY27 指引落地，确认利好后可择机加仓"
             headline = "触发基本面催化提醒：检测到银团契约 / 指引相关 8-K"
             reasons.append(f"近 7 日存在 8-K 且命中关键词（{', '.join(pos_hits[:5])}），请点击下方 SEC 链接确认契约展期或 FY27 指引是否落地。")
         elif is_flash_surge and phase_label in ("盘前", "盘中实时"):
             signal = "GREEN"
+            action_tag = "持有/盯突破加仓"
+            action_advice = f"暂勿盲目追高：已有 ~{cfg['shares']} 股继续持有，等放量站稳 ${rules['breakout_price']:.2f} 再加仓（若冲高遇阻可先出半仓锁利）"
             headline = f"盘前/开盘急拉异动：{phase_label}大涨 {live_chg:+.2f}%（当前 ${ref_price:.2f}）"
             reasons.append(f"{phase_label}涨幅触发 +{flash_surge_pct:.1f}% 急拉提醒，重点盯盘观察是否放量冲击 ${rules['breakout_price']:.2f}。")
         elif ref_price >= rules["resistance_low"]:
             signal = "YELLOW"
+            action_tag = "观望/不追高"
+            action_advice = f"建议观望不动（不追高）：已有 ~{cfg['shares']} 股继续拿，等放量站稳 ${rules['breakout_price']:.2f} 再考虑加仓"
             headline = f"处于 50 日线阻力区（${rules['resistance_low']:.2f}-${rules['breakout_price']:.2f}），观察是否放量突破"
             reasons.append(
                 f"当前价 ${ref_price:.2f}，最新成交量 {vol/1e6:.2f}M，尚未达到 15M 放量突破 ${rules['breakout_price']:.2f} 的右侧加仓标准。"
@@ -700,6 +718,8 @@ def evaluate_flnc(
     return {
         "signal": signal,
         "urgent": signal in ("RED", "GREEN"),
+        "action_tag": action_tag,
+        "action_advice": action_advice,
         "headline": headline,
         "reasons": reasons,
         "checklist": checklist,
@@ -733,6 +753,8 @@ def evaluate_tsla(
     is_flash_surge = live_chg >= flash_surge_pct
 
     signal = "WHITE"
+    action_tag = "持有"
+    action_advice = "继续持有，暂不操作（80 股中长线底仓 + 20 股短线按原计划持有）"
     headline = f"正常持有（均价 ${avg_cost:.0f}，浮盈 {pnl_pct:+.2f}% / {pnl_usd:+,.0f} 美元）"
     reasons: List[str] = []
     checklist: List[Tuple[str, bool, str]] = []
@@ -772,30 +794,44 @@ def evaluate_tsla(
 
     if ref_price < rules["risk_breakdown_price"]:
         signal = "RED"
+        action_tag = "建议出清短线/减仓"
+        action_advice = f"建议出清 20 股短线仓，并评估减持部分底仓控制回撤（已跌破 ${rules['risk_breakdown_price']:.0f} 均线强支撑）"
         headline = f"触发趋势风控预警：跌破 ${rules['risk_breakdown_price']:.0f} 均线强支撑"
         reasons.append(f"参考价 ${ref_price:.2f} 跌破 ${rules['risk_breakdown_price']:.0f}（50/200日均线带），建议评估减仓控制回撤。")
     elif is_flash_drop:
         signal = "RED"
+        action_tag = "建议先出清短线避险"
+        action_advice = f"盘前/开盘剧烈急杀（{live_chg:+.2f}%）：建议优先出清 20 股短线仓锁定利润或避险；80 股底仓以 ${rules['risk_breakdown_price']:.0f} 为防守线"
         headline = f"盘前/开盘急杀预警：{phase_label}大跌 {live_chg:+.2f}%（当前 ${ref_price:.2f}，浮盈 {pnl_pct:+.1f}%）"
         reasons.append(f"{phase_label}跌幅触发 {flash_drop_pct:.1f}% 异动急杀预警，请立即关注是否需要先保护 20 股短线利润或评估事件风险。")
     elif ref_price >= rules["tp2_price"]:
         signal = "GREEN"
+        action_tag = "建议卖出剩余短线仓"
+        action_advice = f"建议出清剩余 10 股短线仓兑现波段利润（已破 ${rules['tp2_price']:.0f}），保留 80 股中长线底仓"
         headline = f"触发短线第二止盈信号：突破 ${rules['tp2_price']:.0f}（可评估出掉剩余 10 股短线仓）"
         reasons.append(f"参考价 ${ref_price:.2f} 已进入 ${rules['tp2_price']:.0f}+ 前高压力区，对应均价浮盈 {pnl_pct:+.1f}%，可兑现剩余短线仓位，保留 80 股底仓。")
     elif ref_price >= rules["tp1_price"]:
         signal = "GREEN"
+        action_tag = "建议卖10股短线止盈"
+        action_advice = f"建议卖出 10 股短线仓锁定第一波利润（摊薄整体成本），剩余 10 股短线 + 80 股底仓继续持有"
         headline = f"触发短线第一止盈信号：突破 ${rules['tp1_price']:.0f}（可评估先出 10 股短线仓）"
         reasons.append(f"参考价 ${ref_price:.2f} 到达短线第一目标位（浮盈 {pnl_pct:+.1f}%），建议评估落袋 10 股短线仓以摊低整手成本。")
     elif is_flash_surge and phase_label in ("盘前", "盘中实时"):
         signal = "GREEN"
+        action_tag = "准备分批止盈短线"
+        action_advice = f"建议提前在 ${rules['tp1_price']:.0f}-${rules['tp1_price']+5:.0f} 挂单卖出 10 股短线仓止盈，80 股底仓不动"
         headline = f"盘前/开盘急拉异动：{phase_label}大涨 {live_chg:+.2f}%（当前 ${ref_price:.2f}，浮盈 {pnl_pct:+.1f}%）"
         reasons.append(f"{phase_label}涨幅触发 +{flash_surge_pct:.1f}% 急拉提醒，可提前准备短线 20 股在 ${rules['tp1_price']:.0f}+ 分批止盈。")
     elif rules["dip_support_low"] <= ref_price < rules["trailing_stop_low"]:
         signal = "YELLOW"
+        action_tag = "评估低吸/守380"
+        action_advice = f"若核心逻辑未破可评估低吸买回短线波段仓；若放量跌破 ${rules['risk_breakdown_price']:.0f} 则转防守减仓"
         headline = f"进入均线支撑低吸观察区（${rules['dip_support_low']:.0f}-${rules['trailing_stop_low']:.0f}）"
         reasons.append(f"回踩至 ${ref_price:.2f}（逼近 50/200 日均线支撑），若 SpaceX/核心逻辑未破，可评估是否接回短线波段仓。")
     elif rules["trailing_stop_low"] <= ref_price <= rules["trailing_stop_high"]:
         signal = "YELLOW"
+        action_tag = "短线准备保本出清"
+        action_advice = "短线 20 股进入移动保本区：若跌破 $400 建议先出清短线仓保住利润，80 股底仓继续拿"
         headline = f"触及短线移动止盈观察区（${rules['trailing_stop_low']:.0f}-${rules['trailing_stop_high']:.0f}）"
         reasons.append(f"当前价 ${ref_price:.2f} 接近 $400 整数防线，关注短线 20 股利润保护，80 股底仓可继续观察。")
     else:
@@ -809,6 +845,8 @@ def evaluate_tsla(
     return {
         "signal": signal,
         "urgent": signal in ("RED", "GREEN", "YELLOW"),
+        "action_tag": action_tag,
+        "action_advice": action_advice,
         "headline": headline,
         "reasons": reasons,
         "checklist": checklist,
@@ -852,11 +890,13 @@ def build_email_content(
 
     flnc_p = flnc_r["mkt"]["pre_price"] or flnc_r["mkt"]["price"]
     tsla_p = tsla_r["mkt"]["pre_price"] or tsla_r["mkt"]["price"]
+    flnc_act = flnc_r["eval"]["action_tag"]
+    tsla_act = tsla_r["eval"]["action_tag"]
     mode_prefix = "🚨盘中急报·" if alert_only else ""
     mode_title = "美股开盘异动急报" if alert_only else "美股盘前监控"
     subject = (
         f"【{mode_prefix}{top_meta['emoji']}{top_meta['tag']}】"
-        f"FLNC ${flnc_p:.2f} | TSLA ${tsla_p:.2f} — {mode_title} ({run_time_cst[:10]})"
+        f"FLNC ${flnc_p:.2f}({flnc_act}) | TSLA ${tsla_p:.2f}({tsla_act}) — {mode_title}"
     )
 
     # Plain-text version
@@ -875,6 +915,7 @@ def build_email_content(
             else ""
         )
         plain_lines.append(f"\n{em} {sym} ({r['cfg']['name']}) — {ev['headline']}")
+        plain_lines.append(f"   📌 操作建议：{ev['action_advice']}")
         plain_lines.append(
             f"   昨收({m['latest_date']}): ${m['price']:.2f} ({m['daily_change_pct']:+.2f}%){pre_txt}"
         )
@@ -964,6 +1005,9 @@ def build_email_content(
               <div style="background:{meta['bg']};border-left:5px solid {meta['border']};padding:14px 16px;">
                 <div style="font-size:12px;color:#64748B;margin-bottom:4px;">{html.escape(sym)} · {html.escape(r['cfg']['name'])} · {html.escape(r['cfg']['role'])}</div>
                 <div style="font-size:16px;font-weight:700;color:{meta['text']};">{meta['emoji']} {html.escape(ev['headline'])}</div>
+                <div style="margin-top:8px;padding:8px 10px;background:#FFFFFF;border-radius:8px;border:1px solid {meta['border']};font-size:13px;font-weight:700;color:{meta['text']};">
+                  📌 操作建议：{html.escape(ev['action_advice'])}
+                </div>
               </div>
               <div style="padding:14px 16px;">
                 <table style="width:100%;border-collapse:collapse;font-size:14px;margin-bottom:10px;">
