@@ -232,11 +232,26 @@ def fetch_market_data_yfinance(symbol: str) -> Dict[str, Any]:
 
     pre_price: Optional[float] = None
     pre_change_pct: Optional[float] = None
+    session_label = "收盘"
     try:
         info = ticker.info or {}
-        if info.get("preMarketPrice"):
+        market_state = str(info.get("marketState") or "").upper()
+        if market_state == "REGULAR":
+            session_label = "盘中实时"
+            reg_p = info.get("regularMarketPrice")
+            if isinstance(reg_p, (int, float)) and reg_p > 0:
+                latest_close = float(reg_p)
+            reg_v = info.get("regularMarketVolume")
+            if isinstance(reg_v, (int, float)) and reg_v > 0:
+                latest_vol = int(reg_v)
+            reg_prev = info.get("regularMarketPreviousClose") or info.get("previousClose")
+            if isinstance(reg_prev, (int, float)) and reg_prev > 0:
+                prev_close = float(reg_prev)
+        elif market_state in ("PRE", "PREPRE") and info.get("preMarketPrice"):
+            session_label = "盘前"
             pre_price = float(info["preMarketPrice"])
-            pre_change_pct = (pre_price - latest_close) / latest_close * 100.0
+            if latest_close > 0:
+                pre_change_pct = (pre_price - latest_close) / latest_close * 100.0
     except Exception:
         pass
 
@@ -248,6 +263,7 @@ def fetch_market_data_yfinance(symbol: str) -> Dict[str, Any]:
     return {
         "symbol": symbol,
         "source": "yfinance",
+        "session_label": session_label,
         "latest_date": latest_date,
         "price": latest_close,
         "prev_close": prev_close,
@@ -569,6 +585,12 @@ def evaluate_flnc(
     vol = mkt["volume"]
     vol_ratio = mkt["vol_ratio"]
     daily_chg = mkt["daily_change_pct"]
+    live_chg = mkt["pre_change_pct"] if (mkt["pre_price"] is not None and mkt["pre_change_pct"] is not None) else daily_chg
+    phase_label = "盘前" if mkt["pre_price"] is not None else (mkt.get("session_label") or "最新交易日")
+    flash_drop_pct = float(rules.get("flash_drop_pct", -7.0))
+    flash_surge_pct = float(rules.get("flash_surge_pct", 8.0))
+    is_flash_drop = live_chg <= flash_drop_pct
+    is_flash_surge = live_chg >= flash_surge_pct
 
     signal = "WHITE"
     headline = "保持轻仓观望（未触发加仓或风控条件）"
@@ -634,6 +656,10 @@ def evaluate_flnc(
         signal = "RED"
         headline = f"触发风控预警：跌破 ${rules['risk_breakdown_price']:.2f}（切勿越跌越补！）"
         reasons.append(f"当前价格 ${ref_price:.2f} 已跌破 ${rules['risk_breakdown_price']:.2f} 关键防线。")
+    if is_flash_drop:
+        signal = "RED"
+        headline = f"盘前/开盘急杀预警：{phase_label}大跌 {live_chg:+.2f}%（当前 ${ref_price:.2f}）"
+        reasons.append(f"{phase_label}跌幅触发 {flash_drop_pct:.1f}% 急杀预警线，请立即检查是否出现突发利空，切勿盲目接飞刀。")
     if neg_hits and has_material_8k:
         signal = "RED"
         headline = "触发基本面风控预警：检测到负面 8-K / 关键词"
@@ -656,6 +682,10 @@ def evaluate_flnc(
             signal = "GREEN"
             headline = "触发基本面催化提醒：检测到银团契约 / 指引相关 8-K"
             reasons.append(f"近 7 日存在 8-K 且命中关键词（{', '.join(pos_hits[:5])}），请点击下方 SEC 链接确认契约展期或 FY27 指引是否落地。")
+        elif is_flash_surge and phase_label in ("盘前", "盘中实时"):
+            signal = "GREEN"
+            headline = f"盘前/开盘急拉异动：{phase_label}大涨 {live_chg:+.2f}%（当前 ${ref_price:.2f}）"
+            reasons.append(f"{phase_label}涨幅触发 +{flash_surge_pct:.1f}% 急拉提醒，重点盯盘观察是否放量冲击 ${rules['breakout_price']:.2f}。")
         elif ref_price >= rules["resistance_low"]:
             signal = "YELLOW"
             headline = f"处于 50 日线阻力区（${rules['resistance_low']:.2f}-${rules['breakout_price']:.2f}），观察是否放量突破"
@@ -669,6 +699,7 @@ def evaluate_flnc(
 
     return {
         "signal": signal,
+        "urgent": signal in ("RED", "GREEN"),
         "headline": headline,
         "reasons": reasons,
         "checklist": checklist,
@@ -690,6 +721,16 @@ def evaluate_tsla(
     pnl_pct = (ref_price - avg_cost) / avg_cost * 100.0
     pnl_usd = (ref_price - avg_cost) * shares
     rsi = mkt["rsi14"]
+    live_chg = (
+        mkt["pre_change_pct"]
+        if (mkt["pre_price"] is not None and mkt["pre_change_pct"] is not None)
+        else mkt["daily_change_pct"]
+    )
+    phase_label = "盘前" if mkt["pre_price"] is not None else (mkt.get("session_label") or "最新交易日")
+    flash_drop_pct = float(rules.get("flash_drop_pct", -4.0))
+    flash_surge_pct = float(rules.get("flash_surge_pct", 5.0))
+    is_flash_drop = live_chg <= flash_drop_pct
+    is_flash_surge = live_chg >= flash_surge_pct
 
     signal = "WHITE"
     headline = f"正常持有（均价 ${avg_cost:.0f}，浮盈 {pnl_pct:+.2f}% / {pnl_usd:+,.0f} 美元）"
@@ -733,6 +774,10 @@ def evaluate_tsla(
         signal = "RED"
         headline = f"触发趋势风控预警：跌破 ${rules['risk_breakdown_price']:.0f} 均线强支撑"
         reasons.append(f"参考价 ${ref_price:.2f} 跌破 ${rules['risk_breakdown_price']:.0f}（50/200日均线带），建议评估减仓控制回撤。")
+    elif is_flash_drop:
+        signal = "RED"
+        headline = f"盘前/开盘急杀预警：{phase_label}大跌 {live_chg:+.2f}%（当前 ${ref_price:.2f}，浮盈 {pnl_pct:+.1f}%）"
+        reasons.append(f"{phase_label}跌幅触发 {flash_drop_pct:.1f}% 异动急杀预警，请立即关注是否需要先保护 20 股短线利润或评估事件风险。")
     elif ref_price >= rules["tp2_price"]:
         signal = "GREEN"
         headline = f"触发短线第二止盈信号：突破 ${rules['tp2_price']:.0f}（可评估出掉剩余 10 股短线仓）"
@@ -741,6 +786,10 @@ def evaluate_tsla(
         signal = "GREEN"
         headline = f"触发短线第一止盈信号：突破 ${rules['tp1_price']:.0f}（可评估先出 10 股短线仓）"
         reasons.append(f"参考价 ${ref_price:.2f} 到达短线第一目标位（浮盈 {pnl_pct:+.1f}%），建议评估落袋 10 股短线仓以摊低整手成本。")
+    elif is_flash_surge and phase_label in ("盘前", "盘中实时"):
+        signal = "GREEN"
+        headline = f"盘前/开盘急拉异动：{phase_label}大涨 {live_chg:+.2f}%（当前 ${ref_price:.2f}，浮盈 {pnl_pct:+.1f}%）"
+        reasons.append(f"{phase_label}涨幅触发 +{flash_surge_pct:.1f}% 急拉提醒，可提前准备短线 20 股在 ${rules['tp1_price']:.0f}+ 分批止盈。")
     elif rules["dip_support_low"] <= ref_price < rules["trailing_stop_low"]:
         signal = "YELLOW"
         headline = f"进入均线支撑低吸观察区（${rules['dip_support_low']:.0f}-${rules['trailing_stop_low']:.0f}）"
@@ -759,6 +808,7 @@ def evaluate_tsla(
 
     return {
         "signal": signal,
+        "urgent": signal in ("RED", "GREEN", "YELLOW"),
         "headline": headline,
         "reasons": reasons,
         "checklist": checklist,
@@ -788,6 +838,7 @@ def fmt_vol(vol: Optional[float]) -> str:
 def build_email_content(
     run_time_cst: str,
     reports: Dict[str, Dict[str, Any]],
+    alert_only: bool = False,
 ) -> Tuple[str, str, str]:
     """Return (subject, plain_text, html_body)."""
     flnc_r = reports["FLNC"]
@@ -801,9 +852,11 @@ def build_email_content(
 
     flnc_p = flnc_r["mkt"]["pre_price"] or flnc_r["mkt"]["price"]
     tsla_p = tsla_r["mkt"]["pre_price"] or tsla_r["mkt"]["price"]
+    mode_prefix = "🚨盘中急报·" if alert_only else ""
+    mode_title = "美股开盘异动急报" if alert_only else "美股盘前监控"
     subject = (
-        f"【{top_meta['emoji']}{top_meta['tag']}】"
-        f"FLNC ${flnc_p:.2f} | TSLA ${tsla_p:.2f} — 美股盘前监控 ({run_time_cst[:10]})"
+        f"【{mode_prefix}{top_meta['emoji']}{top_meta['tag']}】"
+        f"FLNC ${flnc_p:.2f} | TSLA ${tsla_p:.2f} — {mode_title} ({run_time_cst[:10]})"
     )
 
     # Plain-text version
@@ -1037,6 +1090,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="TSLA & FLNC Cloud Stock Monitor")
     parser.add_argument("--config", default=str(Path(__file__).with_name("config.json")))
     parser.add_argument("--dry-run", action="store_true", help="Print report and save preview HTML without emailing")
+    parser.add_argument("--alert-only", action="store_true", help="Only send email if an urgent alert/action signal triggers")
     parser.add_argument("--preview-html", default="", help="Optional path to save rendered HTML preview")
     args = parser.parse_args()
 
@@ -1064,7 +1118,7 @@ def main() -> int:
         ev = evaluate_flnc(scfg, mkt, filings, news) if sym == "FLNC" else evaluate_tsla(scfg, mkt, filings, news)
         reports[sym] = {"cfg": scfg, "mkt": mkt, "filings": filings, "news": news, "eval": ev}
 
-    subject, plain_text, html_body = build_email_content(run_time_cst, reports)
+    subject, plain_text, html_body = build_email_content(run_time_cst, reports, alert_only=args.alert_only)
     print("\n" + "=" * 60)
     print("SUBJECT:", subject)
     print("=" * 60)
@@ -1076,6 +1130,14 @@ def main() -> int:
 
     if args.dry_run:
         print("\n[DRY-RUN] Skipped sending email.")
+        return 0
+
+    urgent_triggered = any(reports[s]["eval"].get("urgent", False) for s in reports)
+    if args.alert_only:
+        if urgent_triggered:
+            send_email(subject, plain_text, html_body)
+        else:
+            print("[ALERT-ONLY] No urgent signal triggered; skipped sending email.")
         return 0
 
     always_send = cfg.get("always_send_email", True)
