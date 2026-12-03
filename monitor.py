@@ -288,6 +288,14 @@ def fetch_market_data_yfinance(symbol: str) -> Dict[str, Any]:
             pre_price = float(info["preMarketPrice"])
             if latest_close > 0:
                 pre_change_pct = (pre_price - latest_close) / latest_close * 100.0
+        elif market_state in ("POST", "POSTPOST", "CLOSED"):
+            session_label = "收盘"
+            reg_p = info.get("regularMarketPrice")
+            reg_prev = info.get("regularMarketPreviousClose")
+            if isinstance(reg_p, (int, float)) and reg_p > 0:
+                latest_close = float(reg_p)
+            if isinstance(reg_prev, (int, float)) and reg_prev > 0:
+                prev_close = float(reg_prev)
     except Exception:
         pass
 
@@ -994,7 +1002,40 @@ def generate_ai_analysis(
         f'}}'
     )
 
-    models = cfg.get("gemini_models") or ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.0-flash"]
+    models = list(cfg.get("gemini_models") or ["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-4-argon"])
+    # Dynamically discover live generateContent text models available to this API key
+    try:
+        list_raw = http_get_bytes(
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",
+            headers={"x-goog-api-key": api_key, "Accept": "application/json"},
+            timeout=15,
+            retries=2,
+        )
+        listed = json.loads(list_raw.decode("utf-8")).get("models", [])
+        skip_tokens = ("tts", "embedding", "imagen", "veo", "audio", "aqa", "robotics", "computer-use", "image")
+        discovered: List[str] = []
+        for item in listed:
+            methods = item.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            mname = str(item.get("name") or "").replace("models/", "").strip()
+            low = mname.lower()
+            if not mname or "gemini" not in low or any(tok in low for tok in skip_tokens):
+                continue
+            discovered.append(mname)
+        # Prefer fast/flash/hydrogen/argon models first
+        discovered.sort(
+            key=lambda n: (
+                0 if any(k in n.lower() for k in ("flash", "hydrogen", "argon")) else 1,
+                n,
+            )
+        )
+        for mname in discovered:
+            if mname not in models:
+                models.append(mname)
+    except Exception as exc:
+        print(f"[WARN] Could not list Gemini models dynamically: {exc}", file=sys.stderr)
+
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
@@ -1003,20 +1044,27 @@ def generate_ai_analysis(
         },
     }
 
-    for model_name in models:
+    for model_name in models[:8]:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(model_name)}:generateContent"
-        try:
-            resp = http_post_json(url, payload, headers={"x-goog-api-key": api_key}, timeout=45)
-            text = resp["candidates"][0]["content"]["parts"][0]["text"].strip()
-            if text.startswith("```"):
-                text = text.strip("`").lstrip("json").strip()
-            parsed = json.loads(text)
-            parsed["_model"] = model_name
-            print(f"[OK] Gemini AI analysis generated via {model_name}")
-            return parsed
-        except Exception as exc:
-            print(f"[WARN] Gemini model {model_name} failed: {exc}", file=sys.stderr)
-            continue
+        for attempt in range(2):
+            try:
+                resp = http_post_json(url, payload, headers={"x-goog-api-key": api_key}, timeout=45)
+                text = resp["candidates"][0]["content"]["parts"][0]["text"].strip()
+                if text.startswith("```"):
+                    text = text.strip("`").lstrip("json").strip()
+                parsed = json.loads(text)
+                parsed["_model"] = model_name
+                print(f"[OK] Gemini AI analysis generated via {model_name}")
+                return parsed
+            except urllib.error.HTTPError as exc:
+                print(f"[WARN] Gemini model {model_name} (try {attempt+1}) failed: HTTP {exc.code}", file=sys.stderr)
+                if exc.code in (429, 500, 503) and attempt == 0:
+                    time.sleep(4)
+                    continue
+                break
+            except Exception as exc:
+                print(f"[WARN] Gemini model {model_name} (try {attempt+1}) failed: {exc}", file=sys.stderr)
+                break
     return None
 
 
