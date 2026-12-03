@@ -90,6 +90,28 @@ def http_get_bytes(url: str, headers: Optional[Dict[str, str]] = None, timeout: 
     raise last_exc
 
 
+def http_post_json(
+    url: str,
+    payload: Dict[str, Any],
+    headers: Optional[Dict[str, str]] = None,
+    timeout: int = 40,
+) -> Dict[str, Any]:
+    body = json.dumps(payload).encode("utf-8")
+    merged = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": BROWSER_UA,
+    }
+    if headers:
+        merged.update(headers)
+    req = urllib.request.Request(url, data=body, headers=merged, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout, context=build_ssl_context()) as resp:
+        raw = resp.read()
+        if resp.headers.get("Content-Encoding", "").lower() == "gzip":
+            raw = gzip.decompress(raw)
+        return json.loads(raw.decode("utf-8"))
+
+
 def compute_sma(values: List[float], window: int) -> Optional[float]:
     if len(values) < window:
         return None
@@ -220,11 +242,25 @@ def fetch_market_data_yfinance(symbol: str) -> Dict[str, Any]:
     if hist is None or len(hist) < 2:
         raise RuntimeError(f"yfinance returned insufficient data for {symbol}")
 
+    opens = [float(x) for x in hist["Open"].dropna().tolist()]
     closes = [float(x) for x in hist["Close"].dropna().tolist()]
     volumes = [int(x) for x in hist["Volume"].fillna(0).tolist()]
     highs = [float(x) for x in hist["High"].dropna().tolist()]
     lows = [float(x) for x in hist["Low"].dropna().tolist()]
-    latest_date = hist.index[-1].strftime("%Y-%m-%d")
+    dates_list = [idx.strftime("%Y-%m-%d") for idx in hist.index]
+    latest_date = dates_list[-1]
+
+    recent_bars = [
+        {
+            "date": dates_list[i],
+            "open": round(opens[i], 2) if i < len(opens) else round(closes[i], 2),
+            "high": round(highs[i], 2),
+            "low": round(lows[i], 2),
+            "close": round(closes[i], 2),
+            "volume": volumes[i],
+        }
+        for i in range(max(0, len(closes) - 5), len(closes))
+    ]
 
     latest_close = closes[-1]
     prev_close = closes[-2]
@@ -281,6 +317,7 @@ def fetch_market_data_yfinance(symbol: str) -> Dict[str, Any]:
         "rsi14": compute_rsi(closes, 14),
         "high_52w": max(highs),
         "low_52w": min(lows),
+        "recent_bars": recent_bars,
     }
 
 
@@ -442,6 +479,10 @@ def fetch_market_data_nasdaq(symbol: str) -> Dict[str, Any]:
         "rsi14": compute_rsi(closes, 14),
         "high_52w": max(b[2] for b in bars),
         "low_52w": min(b[3] for b in bars),
+        "recent_bars": [
+            {"date": b[0], "high": round(b[2], 2), "low": round(b[3], 2), "close": round(b[1], 2), "volume": b[4]}
+            for b in bars[-5:]
+        ],
     }
 
 
@@ -873,10 +914,118 @@ def fmt_vol(vol: Optional[float]) -> str:
     return str(int(vol))
 
 
+def generate_ai_analysis(
+    cfg: Dict[str, Any],
+    reports: Dict[str, Dict[str, Any]],
+    mode: str,
+    run_time_cst: str,
+) -> Optional[Dict[str, Any]]:
+    """Call Google Gemini API (free tier Flash) to interpret tape action, volume & news."""
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        print("[INFO] GEMINI_API_KEY not set; skipping AI analysis (using hard-rule mode).")
+        return None
+
+    mode_desc = {
+        "post-close": "美股刚收盘后的深度复盘（请重点分析当天日内高低振幅、量价配合是否属于缩量洗盘或放量派发，并给出今晚汇丰 App 的限价挂单参考价位）",
+        "pre-market": "美股盘前例行研判（请结合盘前涨跌、隔夜新闻/SEC 公告及前 5 日量价，给出今晚开盘后的操作预案与汇丰限价挂单参考）",
+        "open-alert": "盘前/开盘剧烈异动急报（请第一时间判断这波急拉或急杀背后的新闻原因、量能真伪，直接给出立刻应做的动作：别乱割 / 减仓短线 / 止损出清 / 择机加仓）",
+    }.get(mode, "美股盘面研判")
+
+    compact_data: Dict[str, Any] = {}
+    for sym, r in reports.items():
+        m = r["mkt"]
+        ev = r["eval"]
+        compact_data[sym] = {
+            "role": r["cfg"]["role"],
+            "shares": r["cfg"]["shares"],
+            "avg_cost": r["cfg"].get("avg_cost"),
+            "session_label": m.get("session_label", "收盘"),
+            "latest_date": m["latest_date"],
+            "close_or_live_price": round(m["price"], 2),
+            "daily_change_pct": round(m["daily_change_pct"], 2),
+            "day_high": round(m["day_high"], 2),
+            "day_low": round(m["day_low"], 2),
+            "pre_price": round(m["pre_price"], 2) if m["pre_price"] is not None else None,
+            "pre_change_pct": round(m["pre_change_pct"], 2) if m["pre_change_pct"] is not None else None,
+            "volume": m["volume"],
+            "avg_vol_20": int(m["avg_vol_20"]) if m["avg_vol_20"] else None,
+            "vol_ratio": round(m["vol_ratio"], 2) if m["vol_ratio"] else None,
+            "sma20": round(m["sma20"], 2) if m["sma20"] else None,
+            "sma50": round(m["sma50"], 2) if m["sma50"] else None,
+            "sma200": round(m["sma200"], 2) if m["sma200"] else None,
+            "rsi14": round(m["rsi14"], 1) if m["rsi14"] else None,
+            "recent_5d_bars": m.get("recent_bars", []),
+            "rule_signal": ev["signal"],
+            "rule_action": ev["action_advice"],
+            "recent_sec_filings": [
+                {"date": f["date"], "form": f["form"], "desc": f["description"]}
+                for f in r["filings"][:4]
+            ],
+            "recent_news": [
+                {"time": n["published"], "title": n["title"]}
+                for n in r["news"][:6]
+            ],
+        }
+
+    prompt = (
+        f"你是一位冷静、实战派的美股交易分析师。当前北京时间：{run_time_cst}。\n"
+        f"本次任务类型：{mode_desc}。\n"
+        f"用户使用汇丰银行（HSBC）手动挂限价单交易，持仓为：\n"
+        f"- TSLA：约 100 股，均价 $395（80股中长线底仓 + 20股短线机动仓，重点关注 $450/$480 短线分批止盈与 $400/$380 防守）\n"
+        f"- FLNC：约 110 股极轻观察仓（等待休斯顿产能/毛利修复、2026-12-31 银团契约展期或放量突破 $6.56 确认后再加仓，跌破 $4.50 严禁摊平）\n\n"
+        f"以下是程序刚拉取的真实行情、近 5 日 K 线、SEC 公告与最新新闻（JSON）：\n"
+        f"{json.dumps(compact_data, ensure_ascii=False)}\n\n"
+        f"请严格基于上述数据（严禁编造未出现的价格或新闻），用简洁犀利的中文输出严格合法的 JSON 对象，结构如下：\n"
+        f'{{\n'
+        f'  "overall_summary": "2-3句话总结今日两只票的核心盘面特征、情绪与最需要注意的1件事",\n'
+        f'  "FLNC": {{\n'
+        f'    "verdict_tag": "4-8字操作定调，如：继续观望 / 缩量洗盘别乱割 / 建议试探加仓 / 建议出清止损",\n'
+        f'    "market_read": "结合近5日量价、振幅与新闻，说明今天为什么这样走（区分缩量洗盘 vs 放量利空出逃）",\n'
+        f'    "hsbc_action_plan": "给出具体可执行的汇丰手动操作或限价挂单参考价位（明确买/卖/观望及仓位）",\n'
+        f'    "key_risk": "未来24小时最大的1个风险点"\n'
+        f'  }},\n'
+        f'  "TSLA": {{\n'
+        f'    "verdict_tag": "4-8字操作定调，如：洗盘持有 / 挂单分批止盈 / 先出短线避险",\n'
+        f'    "market_read": "结合近5日量价、振幅与新闻（如SpaceX/股东大会/交付），判断是健康换手还是趋势破坏",\n'
+        f'    "hsbc_action_plan": "针对80股底仓与20股短线分别给出具体操作或汇丰限价单参考",\n'
+        f'    "key_risk": "未来24小时最大的1个风险点"\n'
+        f'  }}\n'
+        f'}}'
+    )
+
+    models = cfg.get("gemini_models") or ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.0-flash"]
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.25,
+            "responseMimeType": "application/json",
+        },
+    }
+
+    for model_name in models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(model_name)}:generateContent"
+        try:
+            resp = http_post_json(url, payload, headers={"x-goog-api-key": api_key}, timeout=45)
+            text = resp["candidates"][0]["content"]["parts"][0]["text"].strip()
+            if text.startswith("```"):
+                text = text.strip("`").lstrip("json").strip()
+            parsed = json.loads(text)
+            parsed["_model"] = model_name
+            print(f"[OK] Gemini AI analysis generated via {model_name}")
+            return parsed
+        except Exception as exc:
+            print(f"[WARN] Gemini model {model_name} failed: {exc}", file=sys.stderr)
+            continue
+    return None
+
+
 def build_email_content(
     run_time_cst: str,
     reports: Dict[str, Dict[str, Any]],
     alert_only: bool = False,
+    mode: str = "pre-market",
+    ai_analysis: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, str, str]:
     """Return (subject, plain_text, html_body)."""
     flnc_r = reports["FLNC"]
@@ -890,10 +1039,22 @@ def build_email_content(
 
     flnc_p = flnc_r["mkt"]["pre_price"] or flnc_r["mkt"]["price"]
     tsla_p = tsla_r["mkt"]["pre_price"] or tsla_r["mkt"]["price"]
-    flnc_act = flnc_r["eval"]["action_tag"]
-    tsla_act = tsla_r["eval"]["action_tag"]
-    mode_prefix = "🚨盘中急报·" if alert_only else ""
-    mode_title = "美股开盘异动急报" if alert_only else "美股盘前监控"
+    flnc_act = (ai_analysis or {}).get("FLNC", {}).get("verdict_tag") or flnc_r["eval"]["action_tag"]
+    tsla_act = (ai_analysis or {}).get("TSLA", {}).get("verdict_tag") or tsla_r["eval"]["action_tag"]
+
+    if alert_only or mode == "open-alert":
+        mode_prefix = "🚨盘中急报·"
+        mode_title = "美股开盘异动急报"
+        header_title = "TSLA & FLNC 开盘/盘中异动急报"
+    elif mode == "post-close":
+        mode_prefix = "🌅收盘复盘·"
+        mode_title = "美股收盘深度复盘"
+        header_title = "TSLA & FLNC 美股收盘 AI 深度复盘"
+    else:
+        mode_prefix = ""
+        mode_title = "美股盘前监控"
+        header_title = "TSLA & FLNC 美股盘前 AI 监控简报"
+
     subject = (
         f"【{mode_prefix}{top_meta['emoji']}{top_meta['tag']}】"
         f"FLNC ${flnc_p:.2f}({flnc_act}) | TSLA ${tsla_p:.2f}({tsla_act}) — {mode_title}"
@@ -901,9 +1062,12 @@ def build_email_content(
 
     # Plain-text version
     plain_lines = [
-        f"美股盘前监控简报 | 运行时间: {run_time_cst} (北京时间)",
+        f"{header_title} | 运行时间: {run_time_cst} (北京时间)",
         "=" * 56,
     ]
+    if ai_analysis and ai_analysis.get("overall_summary"):
+        plain_lines.append(f"\n🤖 Gemini AI 总评 ({ai_analysis.get('_model', 'Gemini')}):")
+        plain_lines.append(f"   {ai_analysis['overall_summary']}")
     for sym in ("FLNC", "TSLA"):
         r = reports[sym]
         m = r["mkt"]
@@ -915,7 +1079,13 @@ def build_email_content(
             else ""
         )
         plain_lines.append(f"\n{em} {sym} ({r['cfg']['name']}) — {ev['headline']}")
-        plain_lines.append(f"   📌 操作建议：{ev['action_advice']}")
+        plain_lines.append(f"   📌 硬规则建议：{ev['action_advice']}")
+        ai_sym = (ai_analysis or {}).get(sym)
+        if isinstance(ai_sym, dict):
+            plain_lines.append(f"   🤖 AI 定调：{ai_sym.get('verdict_tag', '')}")
+            plain_lines.append(f"   🤖 盘面解读：{ai_sym.get('market_read', '')}")
+            plain_lines.append(f"   🏦 汇丰操作参考：{ai_sym.get('hsbc_action_plan', '')}")
+            plain_lines.append(f"   ⚠️ 24h风险：{ai_sym.get('key_risk', '')}")
         plain_lines.append(
             f"   昨收({m['latest_date']}): ${m['price']:.2f} ({m['daily_change_pct']:+.2f}%){pre_txt}"
         )
@@ -999,6 +1169,18 @@ def build_email_content(
         else:
             news_html = "<li style='color:#94A3B8;font-size:13px;'>近 48 小时无新增重点新闻</li>"
 
+        ai_sym = (ai_analysis or {}).get(sym)
+        ai_card_html = ""
+        if isinstance(ai_sym, dict):
+            ai_card_html = f"""
+                <div style="margin:10px 0 12px;padding:12px 14px;background:#EEF2FF;border:1px solid #C7D2FE;border-radius:10px;font-size:13px;line-height:1.55;color:#1E1B4B;">
+                  <div style="font-weight:700;color:#3730A3;margin-bottom:6px;">🤖 Gemini AI 深度研判 · {html.escape(str(ai_sym.get('verdict_tag', '')))}</div>
+                  <div style="margin-bottom:5px;"><strong>盘面解读：</strong>{html.escape(str(ai_sym.get('market_read', '')))}</div>
+                  <div style="margin-bottom:5px;"><strong>🏦 汇丰操作参考：</strong>{html.escape(str(ai_sym.get('hsbc_action_plan', '')))}</div>
+                  <div style="color:#7C2D12;"><strong>⚠️ 24h 核心风险：</strong>{html.escape(str(ai_sym.get('key_risk', '')))}</div>
+                </div>
+            """
+
         sections_html.append(
             f"""
             <div style="border:1px solid #E2E8F0;border-radius:12px;margin-bottom:18px;overflow:hidden;background:#FFFFFF;">
@@ -1006,15 +1188,22 @@ def build_email_content(
                 <div style="font-size:12px;color:#64748B;margin-bottom:4px;">{html.escape(sym)} · {html.escape(r['cfg']['name'])} · {html.escape(r['cfg']['role'])}</div>
                 <div style="font-size:16px;font-weight:700;color:{meta['text']};">{meta['emoji']} {html.escape(ev['headline'])}</div>
                 <div style="margin-top:8px;padding:8px 10px;background:#FFFFFF;border-radius:8px;border:1px solid {meta['border']};font-size:13px;font-weight:700;color:{meta['text']};">
-                  📌 操作建议：{html.escape(ev['action_advice'])}
+                  📌 硬规则建议：{html.escape(ev['action_advice'])}
                 </div>
               </div>
               <div style="padding:14px 16px;">
+                {ai_card_html}
                 <table style="width:100%;border-collapse:collapse;font-size:14px;margin-bottom:10px;">
                   <tr>
-                    <td style="padding:6px 0;color:#64748B;">最近收盘（{html.escape(m['latest_date'])}）</td>
+                    <td style="padding:6px 0;color:#64748B;">最近收盘/盘中（{html.escape(m['latest_date'])}）</td>
                     <td style="padding:6px 0;text-align:right;font-weight:700;color:#0F172A;">
                       ${m['price']:.2f} <span style="color:{chg_color};">({m['daily_change_pct']:+.2f}%)</span>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td style="padding:6px 0;color:#64748B;">日内高 / 低（振幅）</td>
+                    <td style="padding:6px 0;text-align:right;color:#0F172A;">
+                      ${m['day_high']:.2f} / ${m['day_low']:.2f}（${m['day_high'] - m['day_low']:.2f}）
                     </td>
                   </tr>
                   <tr>
@@ -1052,15 +1241,29 @@ def build_email_content(
             """
         )
 
+    ai_banner_html = ""
+    if ai_analysis and ai_analysis.get("overall_summary"):
+        ai_banner_html = f"""
+    <div style="background:#312E81;color:#EEF2FF;padding:14px 18px;border-radius:12px;margin-bottom:16px;font-size:13px;line-height:1.6;">
+      <div style="font-weight:700;font-size:14px;margin-bottom:4px;">🤖 Gemini AI 盘面总评（{html.escape(str(ai_analysis.get('_model', 'Gemini')))}）</div>
+      <div>{html.escape(str(ai_analysis['overall_summary']))}</div>
+    </div>"""
+    else:
+        ai_banner_html = """
+    <div style="background:#FFF7ED;color:#9A3412;border:1px solid #FDBA74;padding:10px 14px;border-radius:10px;margin-bottom:16px;font-size:12px;">
+      💡 提示：在 GitHub 仓库 Secrets 中添加免费 <code>GEMINI_API_KEY</code> 后，每封邮件将自动解锁 Gemini AI 深度盘面与新闻研判。
+    </div>"""
+
     html_body = f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
 <body style="margin:0;padding:16px;background:#F1F5F9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'PingFang SC','Microsoft YaHei',sans-serif;">
   <div style="max-width:680px;margin:0 auto;">
-    <div style="background:#0F172A;color:#F8FAFC;padding:16px 20px;border-radius:12px;margin-bottom:16px;">
-      <div style="font-size:18px;font-weight:700;">TSLA &amp; FLNC 美股盘前监控简报</div>
+    <div style="background:#0F172A;color:#F8FAFC;padding:16px 20px;border-radius:12px;margin-bottom:14px;">
+      <div style="font-size:18px;font-weight:700;">{html.escape(header_title)}</div>
       <div style="font-size:12px;color:#94A3B8;margin-top:4px;">运行时间：{html.escape(run_time_cst)}（北京时间）· GitHub Actions 云端自动推送</div>
     </div>
+    {ai_banner_html}
     {''.join(sections_html)}
     <div style="text-align:center;font-size:12px;color:#94A3B8;padding:8px 0;">
       本简报基于公开行情、SEC EDGAR 官方公告与预设规则自动生成，仅供决策参考，不构成个性化投资建议。
@@ -1133,6 +1336,7 @@ def send_email(subject: str, plain_text: str, html_body: str) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="TSLA & FLNC Cloud Stock Monitor")
     parser.add_argument("--config", default=str(Path(__file__).with_name("config.json")))
+    parser.add_argument("--mode", default="pre-market", choices=["pre-market", "post-close", "open-alert"])
     parser.add_argument("--dry-run", action="store_true", help="Print report and save preview HTML without emailing")
     parser.add_argument("--alert-only", action="store_true", help="Only send email if an urgent alert/action signal triggers")
     parser.add_argument("--preview-html", default="", help="Optional path to save rendered HTML preview")
@@ -1162,7 +1366,19 @@ def main() -> int:
         ev = evaluate_flnc(scfg, mkt, filings, news) if sym == "FLNC" else evaluate_tsla(scfg, mkt, filings, news)
         reports[sym] = {"cfg": scfg, "mkt": mkt, "filings": filings, "news": news, "eval": ev}
 
-    subject, plain_text, html_body = build_email_content(run_time_cst, reports, alert_only=args.alert_only)
+    urgent_triggered = any(reports[s]["eval"].get("urgent", False) for s in reports)
+    if args.alert_only and not args.dry_run and not urgent_triggered:
+        print("[ALERT-ONLY] No urgent signal triggered; skipped AI call and email.")
+        return 0
+
+    ai_analysis = generate_ai_analysis(cfg, reports, args.mode, run_time_cst)
+    subject, plain_text, html_body = build_email_content(
+        run_time_cst,
+        reports,
+        alert_only=args.alert_only,
+        mode=args.mode,
+        ai_analysis=ai_analysis,
+    )
     print("\n" + "=" * 60)
     print("SUBJECT:", subject)
     print("=" * 60)
@@ -1176,7 +1392,6 @@ def main() -> int:
         print("\n[DRY-RUN] Skipped sending email.")
         return 0
 
-    urgent_triggered = any(reports[s]["eval"].get("urgent", False) for s in reports)
     if args.alert_only:
         if urgent_triggered:
             send_email(subject, plain_text, html_body)
