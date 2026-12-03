@@ -1,17 +1,28 @@
-name: TSLA & FLNC Pre-Market & Open Alert Monitor
+name: TSLA & FLNC AI Market Monitor
 
 on:
   schedule:
-    # 1) 北京时间 21:00 (UTC 13:00)：盘前例行完整简报（每天必发）
+    # 1) 北京时间周二至周六 06:00 (UTC 周一至周五 22:00)：美股收盘后 AI 深度复盘（每交易日必发）
+    - cron: "0 22 * * 1-5"
+    # 2) 北京时间周一至周五 21:00 (UTC 13:00)：盘前例行 AI 简报（每交易日必发）
     - cron: "0 13 * * 1-5"
-    # 2) 北京时间 21:45 (UTC 13:45)：冬令时盘前冲刺 / 夏令时刚开盘15分钟（仅异动/触发信号时发急报）
+    # 3) 北京时间周一至周五 21:45 (UTC 13:45)：盘前冲刺 / 夏令时刚开盘15分钟（仅异动/触发信号时发急报）
     - cron: "45 13 * * 1-5"
-    # 3) 北京时间 22:40 (UTC 14:40)：冬令时刚开盘10分钟（仅异动/触发信号时发急报）
+    # 4) 北京时间周一至周五 22:40 (UTC 14:40)：冬令时刚开盘10分钟（仅异动/触发信号时发急报）
     - cron: "40 14 * * 1-5"
-    # 4) 北京时间 23:15 (UTC 15:15)：冬令时开盘45分钟方向复核（仅异动/触发信号时发急报）
+    # 5) 北京时间周一至周五 23:15 (UTC 15:15)：冬令时开盘45分钟方向复核（仅异动/触发信号时发急报）
     - cron: "15 15 * * 1-5"
   workflow_dispatch:
     inputs:
+      mode:
+        description: "运行模式（盘前简报 / 收盘深度复盘 / 开盘异动检查）"
+        required: false
+        default: "pre-market"
+        type: choice
+        options:
+          - "pre-market"
+          - "post-close"
+          - "open-alert"
       dry_run:
         description: "仅在日志中试跑，不发送邮件"
         required: false
@@ -47,7 +58,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run TSLA & FLNC stock monitor
+      - name: Run TSLA & FLNC AI stock monitor
         env:
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
@@ -55,16 +66,26 @@ jobs:
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           CRON_EXPR: ${{ github.event.schedule }}
         run: |
+          MODE="${{ github.event.inputs.mode }}"
           ARGS=""
           if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
             ARGS="$ARGS --dry-run"
           fi
-          # 仅 21:00 (0 13 * * 1-5) 例行必发，其余 3 个盘前冲刺/开盘时段自动启用 --alert-only（有异动才急报）
-          if [ "${{ github.event.inputs.alert_only }}" = "true" ]; then
-            ARGS="$ARGS --alert-only"
-          elif [ "$CRON_EXPR" != "" ] && [ "$CRON_EXPR" != "0 13 * * 1-5" ]; then
+          if [ "$CRON_EXPR" = "0 22 * * 1-5" ]; then
+            MODE="post-close"
+          elif [ "$CRON_EXPR" = "0 13 * * 1-5" ]; then
+            MODE="pre-market"
+          elif [ "$CRON_EXPR" != "" ]; then
+            MODE="open-alert"
             ARGS="$ARGS --alert-only"
           fi
-          python monitor.py $ARGS
+          if [ "${{ github.event.inputs.alert_only }}" = "true" ]; then
+            ARGS="$ARGS --alert-only"
+          fi
+          if [ -z "$MODE" ]; then
+            MODE="pre-market"
+          fi
+          python monitor.py --mode "$MODE" $ARGS
